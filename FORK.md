@@ -198,7 +198,9 @@ the version string.
   - `GetFrameDeltaTime()` is the one read of a frame's time for ticks, used by `IncreaseTick` and
     `UpdateNormalizedDeltaTime` (which works out a frame's ticks by the same test). **While the option
     is on, a frame on which a local client is started or the server has a client makes its ticks from
-    unscaled time**, logged once, so a server with a client never runs on scaled time.
+    unscaled time**, logged once, so a server with a client never makes its ticks from scaled time.
+    Only the ticks fall back: Unity's game time and physics keep whatever `Time.captureDeltaTime` the
+    caller set, so a caller that sees a client undoes its capture itself.
   - Keep `Time.timeScale` at 1 while it is on: `NormalizedDeltaTime` scales by it again.
   - Physics is untouched: with `PhysicsMode.Unity` it steps on Unity's own Fixed Timestep, which
     follows capture too, so a server left at 0.02 still takes about 0.83 physics steps a tick.
