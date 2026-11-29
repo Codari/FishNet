@@ -179,6 +179,32 @@ differently except the extra byte and the version string. (Codari/ProjectOmega #
     apart from the adjusted delta, and the alignment nudges back from nominal as it always has.
   - **A client that stops** forgets the pace and the last report (`ResetReplicateQueuePacing`).
 
+### 7. A server can make its ticks from scaled frame time (`4.7.4+4`)
+
+Upstream makes ticks from `Time.unscaledDeltaTime`, which does not follow `Time.captureDeltaTime`, so a
+server cannot be stepped one tick a frame, as fast as its frames go: an offline simulation with no
+clients, such as a bot-only match a trainer advances (Codari/ProjectOmega OMEGA-736, #773). Now
+`TimeManager.SetUseScaledFrameTime(true)` makes ticks from `Time.deltaTime`, which follows capture and
+`Time.timeScale`; with `Time.captureDeltaTime` set to `TickDelta` and the frame rate uncapped, every
+frame is one tick. Off by default, and nothing behaves differently until code switches it on, except
+the version string.
+
+- `Runtime/Managing/Timing/TimeManager.cs`:
+  - `_useScaledFrameTime`, **not serialized**: a saved scene or prefab cannot switch it on, only code
+    can. `UseScaledFrameTime` reads it.
+  - `SetUseScaledFrameTime(bool)` returns whether the setting is now the value asked for. **Switching
+    it on is refused** while a local client is started or the server has any client, since a client's
+    prediction and its replicate pacing (§ 6) are measured in real time.
+  - `GetFrameDeltaTime()` is the one read of a frame's time for ticks, used by `IncreaseTick` and
+    `UpdateNormalizedDeltaTime` (which works out a frame's ticks by the same test). **While the option
+    is on, a frame on which a local client is started or the server has a client makes its ticks from
+    unscaled time**, logged once, so a server with a client never runs on scaled time.
+  - Keep `Time.timeScale` at 1 while it is on: `NormalizedDeltaTime` scales by it again.
+  - Physics is untouched: with `PhysicsMode.Unity` it steps on Unity's own Fixed Timestep, which
+    follows capture too, so a server left at 0.02 still takes about 0.83 physics steps a tick.
+- `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+4"`, with `package.json` (§ Versions).
+  The wire is unchanged.
+
 ## Branches
 
 - `main`, the default branch: released versions, the commits consuming projects pin.
