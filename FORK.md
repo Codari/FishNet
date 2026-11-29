@@ -202,6 +202,9 @@ the version string.
     Only the ticks fall back: Unity's game time and physics keep whatever `Time.captureDeltaTime` the
     caller set, so a caller that sees a client undoes its capture itself.
   - Keep `Time.timeScale` at 1 while it is on: `NormalizedDeltaTime` scales by it again.
+  - A frame whose `Time.deltaTime` is `TickDelta` rounded to a float counts as exactly `TickDelta`: a
+    float 1/60 is about 8.7e-10 s over the double, and the remainder would otherwise creep up to a frame
+    of two ticks about once in 1.9e7 frames.
   - Physics is untouched: with `PhysicsMode.Unity` it steps on Unity's own Fixed Timestep, which
     follows capture too, so a server left at 0.02 still takes about 0.83 physics steps a tick.
 - `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+4"`, with `package.json` (§ Versions).

@@ -402,7 +402,10 @@ namespace FishNet.Managing.Timing
                 return Time.unscaledDeltaTime;
             }
 
-            return Time.deltaTime;
+            /* Time.deltaTime is a float, so a frame captured at TickDelta reads as TickDelta rounded to a float, a little over it at 60 Hz.
+             * Counted as exactly TickDelta, so the remainder never creeps up to an extra tick on one frame. */
+            float delta = Time.deltaTime;
+            return delta == (float)TickDelta ? TickDelta : delta;
         }
 
         /// <summary>
