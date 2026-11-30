@@ -133,6 +133,7 @@ namespace FishNet.CodeGenerating.ILCore
         private bool ModifyMakePublicMethods(CodegenSession session)
         {
             string makePublicTypeFullName = typeof(MakePublicAttribute).FullName;
+            List<MethodDefinition> madePublicVirtuals = new();
             foreach (TypeDefinition td in session.Module.Types)
             {
                 foreach (CustomAttribute tdCustomAttribute in td.CustomAttributes)
@@ -149,14 +150,78 @@ namespace FishNet.CodeGenerating.ILCore
                     {
                         if (ca.AttributeType.FullName == makePublicTypeFullName)
                         {
-                            md.Attributes &= ~MethodAttributes.Assembly;
-                            md.Attributes |= MethodAttributes.Public;
+                            SetPublic(md);
+                            if (md.IsVirtual)
+                                madePublicVirtuals.Add(md);
                         }
                     }
                 }
             }
 
+            MakeOverridesPublic(session, madePublicVirtuals);
+
             // There is always at least one modified.
+            return true;
+        }
+
+        /// <summary>
+        /// Gives a method public access. Access is one value under MemberAccessMask, not a set of flags, so it is replaced, never OR-ed.
+        /// </summary>
+        private static void SetPublic(MethodDefinition md)
+        {
+            md.Attributes = (md.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Public;
+        }
+
+        /// <summary>
+        /// Codari fork (FORK.md 8): makes public every override, in this module, of a virtual that MakePublic made public.
+        /// An override may not have less access than the method it overrides. CoreCLR refuses to load such a type
+        /// (TypeLoadException "Derived method ... cannot reduce access"); Mono and IL2CPP do not check.
+        /// </summary>
+        private static void MakeOverridesPublic(CodegenSession session, List<MethodDefinition> madePublicVirtuals)
+        {
+            if (madePublicVirtuals.Count == 0)
+                return;
+
+            foreach (TypeDefinition td in session.Module.GetTypes())
+            {
+                foreach (MethodDefinition md in td.Methods)
+                {
+                    if (!md.IsVirtual || md.IsNewSlot || md.IsPublic)
+                        continue;
+                    if (OverridesAny(md, madePublicVirtuals))
+                        SetPublic(md);
+                }
+            }
+        }
+
+        /// <summary>
+        /// True if a method overrides one of the given virtuals, walking its type's bases within this module.
+        /// The virtuals are all declared in this module, so the walk stops at the first base outside it.
+        /// </summary>
+        private static bool OverridesAny(MethodDefinition md, List<MethodDefinition> virtuals)
+        {
+            TypeReference baseRef = md.DeclaringType.BaseType;
+            while (baseRef?.GetElementType() is TypeDefinition baseTd)
+            {
+                foreach (MethodDefinition candidate in virtuals)
+                {
+                    if (candidate.DeclaringType == baseTd && SameSignature(md, candidate))
+                        return true;
+                }
+                baseRef = baseTd.BaseType;
+            }
+            return false;
+        }
+
+        private static bool SameSignature(MethodDefinition a, MethodDefinition b)
+        {
+            if (a.Name != b.Name || a.Parameters.Count != b.Parameters.Count || a.ReturnType.FullName != b.ReturnType.FullName)
+                return false;
+            for (int i = 0; i < a.Parameters.Count; i++)
+            {
+                if (a.Parameters[i].ParameterType.FullName != b.Parameters[i].ParameterType.FullName)
+                    return false;
+            }
             return true;
         }
 

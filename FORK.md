@@ -210,6 +210,39 @@ the version string.
 - `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+4"`, with `package.json` (§ Versions).
   The wire is unchanged.
 
+### 8. An override of a `[MakePublic]` virtual is made public too, so CoreCLR loads FishNet (`4.7.4+5`)
+
+At compile time the codegen makes every method marked `[MakePublic]` public
+(`FishNetILPP.ModifyMakePublicMethods`). Six of these methods are virtual, all `protected internal` on
+`SyncBase`: `OnStartCallback`, `OnStopCallback`, `WriteDelta`, `WriteFull`, `Read` and `ResetState`. Their
+overrides in `SyncVar`, `SyncList`, `SyncDictionary`, `SyncHashSet`, `SyncTimer` and `SyncStopwatch` carry no
+attribute, so upstream leaves them `protected internal`. An override with less access than the method it
+overrides is invalid IL. Mono and IL2CPP load it without checking, but **CoreCLR refuses the type**:
+`TypeLoadException: Derived method 'Read' in type 'FishNet.Object.Synchronizing.SyncVar`1' ... cannot reduce access`,
+thrown while FishNet.Runtime's types are registered, so a CoreCLR player stops at start-up
+(Codari/ProjectOmega OMEGA-806).
+
+- `CodeGenerating/ILCore/FishNetILPP.cs`:
+  - `ModifyMakePublicMethods` collects the virtuals it makes public, then `MakeOverridesPublic` makes public
+    every override of them in the same module: a virtual, non-`newslot` method whose type's base chain, within
+    the module, declares one of them with the same name, parameter types and return type.
+  - Access is set by replacing the value under `MethodAttributes.MemberAccessMask` (`SetPublic`). Upstream's
+    `&= ~Assembly; |= Public` gives public for every starting access, but only by accident: access is a value,
+    not a set of flags.
+  - Only overrides in FishNet's own assemblies are reached, since the pass runs only on them. Codegen's generated
+    overrides in other assemblies are public already (`PUBLIC_VIRTUAL_ATTRIBUTES`). **Not covered:** a custom
+    `SyncBase` subclass written in another assembly. C# emits its overrides as `protected`, which CoreCLR would
+    refuse the same way. Codari/ProjectOmega has none.
+- `Runtime/Object/NetworkBehaviour/NetworkBehaviour.Prediction.cs`: `Replicate_Replay_Start` is marked
+  `[MakePublic]`, like its siblings `EmptyReplicatesQueueIntoHistory_Start` and `Reconcile_Client_Start`.
+  Upstream left it `internal`, while the prediction codegen writes a public override of it into every user
+  NetworkBehaviour with a replicate (`PredictionProcessor`). CoreCLR refuses an override of a method its assembly
+  cannot see: `TypeLoadException: Method 'Replicate_Replay_Start' on type '...NetworkedPlayerController' ... is
+  overriding a method that is not visible from that assembly`.
+- Widening access changes nothing for Mono or IL2CPP. Nothing in the runtime behaves differently, and the wire is
+  unchanged.
+- `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+5"`, with `package.json`.
+
 ## Branches
 
 - `main`, the default branch: released versions, the commits consuming projects pin.
