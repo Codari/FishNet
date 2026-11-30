@@ -165,6 +165,11 @@ namespace FishNet.Managing.Timing
         /// How long the local client has been connected.
         /// </summary>
         public float ClientUptime { get; private set; }
+        /// <summary>
+        /// True while ticks are made from Time.deltaTime, which follows Time.captureDeltaTime and Time.timeScale, instead of Time.unscaledDeltaTime.
+        /// Off by default; switched only from code, by SetUseScaledFrameTime.
+        /// </summary>
+        public bool UseScaledFrameTime => _useScaledFrameTime;
         #endregion
 
         #region Serialized.
@@ -230,6 +235,14 @@ namespace FishNet.Managing.Timing
         #endregion
 
         #region Private.
+        /// <summary>
+        /// True to make ticks from Time.deltaTime rather than Time.unscaledDeltaTime. Not serialized, so no saved scene or prefab can switch it on.
+        /// </summary>
+        private bool _useScaledFrameTime;
+        /// <summary>
+        /// True once the fall-back to unscaled time while a client is present has been logged, since scaled time was last switched on.
+        /// </summary>
+        private bool _scaledFrameTimeFallbackLogged;
         /// <summary>
         /// </summary>
         private uint _localTick;
@@ -334,6 +347,65 @@ namespace FishNet.Managing.Timing
         {
             value = Mathf.Clamp(value, 0f, float.PositiveInfinity);
             _physicsTimeScale = value;
+        }
+
+        /// <summary>
+        /// Makes ticks from Time.deltaTime, which follows Time.captureDeltaTime and Time.timeScale, instead of Time.unscaledDeltaTime.
+        /// With Time.captureDeltaTime set to TickDelta and the frame rate uncapped, a server runs exactly one tick a frame, as fast as its frames go: an offline simulation, not a real-time one.
+        /// Only for a server with no clients: a client's prediction and its replicate pacing are measured in real time.
+        /// Switching it on is refused, and false returned, while a local client is started or the server has any client;
+        /// and while it is on, a frame on which either is true makes its ticks from unscaled time, logged once.
+        /// Keep Time.timeScale at 1 while it is on: NormalizedDeltaTime scales by it again.
+        /// Off by default, and never serialized, so it is on only where code switches it on.
+        /// </summary>
+        /// <param name = "value">True for scaled frame time, false for FishNet's default unscaled time.</param>
+        /// <returns>True if the setting is now value.</returns>
+        public bool SetUseScaledFrameTime(bool value)
+        {
+            if (value && HasClientsForFrameTime())
+            {
+                NetworkManager.LogWarning($"Scaled frame time cannot be used while a client is started or connected. Ticks stay on unscaled time.");
+                return false;
+            }
+
+            _useScaledFrameTime = value;
+            _scaledFrameTimeFallbackLogged = false;
+            return true;
+        }
+
+        /// <summary>
+        /// True while a local client is started or the local server has any client: then ticks are made from unscaled time whatever UseScaledFrameTime says.
+        /// </summary>
+        private bool HasClientsForFrameTime()
+        {
+            if (NetworkManager == null)
+                return false;
+
+            return NetworkManager.IsClientStarted || (NetworkManager.IsServerStarted && NetworkManager.ServerManager.Clients.Count > 0);
+        }
+
+        /// <summary>
+        /// This frame's time for making ticks: Time.unscaledDeltaTime, or Time.deltaTime while UseScaledFrameTime is on and no client is present.
+        /// </summary>
+        private double GetFrameDeltaTime()
+        {
+            if (!_useScaledFrameTime)
+                return Time.unscaledDeltaTime;
+
+            if (HasClientsForFrameTime())
+            {
+                if (!_scaledFrameTimeFallbackLogged)
+                {
+                    _scaledFrameTimeFallbackLogged = true;
+                    NetworkManager.LogWarning($"A client is present while scaled frame time is on. Ticks are made from unscaled time while it is.");
+                }
+                return Time.unscaledDeltaTime;
+            }
+
+            /* Time.deltaTime is a float, so a frame captured at TickDelta reads as TickDelta rounded to a float, a little over it at 60 Hz.
+             * Counted as exactly TickDelta, so the remainder never creeps up to an extra tick on one frame. */
+            float delta = Time.deltaTime;
+            return delta == (float)TickDelta ? TickDelta : delta;
         }
 
         /// <summary>
@@ -742,7 +814,7 @@ namespace FishNet.Managing.Timing
         private void UpdateNormalizedDeltaTime()
         {
             double timePerSimulation = NetworkManager.IsServerStarted ? TickDelta : PacedTickDelta;
-            double frameDelta = Time.unscaledDeltaTime;
+            double frameDelta = GetFrameDeltaTime();
             if (timePerSimulation <= 0d)
             {
                 NormalizedDeltaTime = (float)frameDelta * Time.timeScale;
@@ -798,7 +870,7 @@ namespace FishNet.Managing.Timing
                 return;
             }
 
-            double time = Time.unscaledDeltaTime;
+            double time = GetFrameDeltaTime();
 
             _elapsedTickTime += time;
             FrameTicked = _elapsedTickTime >= timePerSimulation;
