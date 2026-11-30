@@ -741,6 +741,8 @@ namespace FishNet.Object
         /// <summary>
         /// Called internally when an input from localTick should be replayed.
         /// </summary>
+        // Codari fork (FORK.md 8): codegen overrides this in user assemblies, as it does its siblings, so it must be public there too.
+        [MakePublic]
         internal virtual void Replicate_Replay_Start(uint replayTick) { }
 
         /// <summary>
