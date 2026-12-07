@@ -240,7 +240,7 @@ namespace FishNet.Managing.Timing
         /// </summary>
         private bool _useScaledFrameTime;
         /// <summary>
-        /// True once the fall-back to unscaled time while a client is present has been logged, since scaled time was last switched on.
+        /// True once the fall-back to unscaled time while a remote client is present has been logged, since scaled time was last switched on.
         /// </summary>
         private bool _scaledFrameTimeFallbackLogged;
         /// <summary>
@@ -352,8 +352,9 @@ namespace FishNet.Managing.Timing
         /// <summary>
         /// Makes ticks from Time.deltaTime, which follows Time.captureDeltaTime and Time.timeScale, instead of Time.unscaledDeltaTime.
         /// With Time.captureDeltaTime set to TickDelta and the frame rate uncapped, a server runs exactly one tick a frame, as fast as its frames go: an offline simulation, not a real-time one.
-        /// Only for a server with no clients: a client's prediction and its replicate pacing are measured in real time.
-        /// Switching it on is refused, and false returned, while a local client is started or the server has any client;
+        /// Only for a server with no remote client: a remote client's prediction and its replicate pacing are measured in real time.
+        /// A host's own client is allowed, since it shares this manager's ticks: it neither predicts nor paces, and its ping counts ticks alone while this is on.
+        /// Switching it on is refused, and false returned, while a client is started without the server or the server has a client other than its own;
         /// and while it is on, a frame on which either is true makes its ticks from unscaled time, logged once.
         /// Keep Time.timeScale at 1 while it is on: NormalizedDeltaTime scales by it again.
         /// Off by default, and never serialized, so it is on only where code switches it on.
@@ -362,9 +363,9 @@ namespace FishNet.Managing.Timing
         /// <returns>True if the setting is now value.</returns>
         public bool SetUseScaledFrameTime(bool value)
         {
-            if (value && HasClientsForFrameTime())
+            if (value && HasRemoteClientsForFrameTime())
             {
-                NetworkManager.LogWarning($"Scaled frame time cannot be used while a client is started or connected. Ticks stay on unscaled time.");
+                NetworkManager.LogWarning($"Scaled frame time cannot be used while a remote client is started or connected. Ticks stay on unscaled time.");
                 return false;
             }
 
@@ -374,30 +375,45 @@ namespace FishNet.Managing.Timing
         }
 
         /// <summary>
-        /// True while a local client is started or the local server has any client: then ticks are made from unscaled time whatever UseScaledFrameTime says.
+        /// True while a client is started without the local server, or the local server has a client other than the host's own:
+        /// then ticks are made from unscaled time whatever UseScaledFrameTime says. A host's own client shares this manager's ticks, so it is not counted.
         /// </summary>
-        private bool HasClientsForFrameTime()
+        private bool HasRemoteClientsForFrameTime()
         {
             if (NetworkManager == null)
                 return false;
 
-            return NetworkManager.IsClientStarted || (NetworkManager.IsServerStarted && NetworkManager.ServerManager.Clients.Count > 0);
+            if (!NetworkManager.IsServerStarted)
+                return NetworkManager.IsClientStarted;
+
+            foreach (NetworkConnection connection in NetworkManager.ServerManager.Clients.Values)
+            {
+                if (!connection.IsLocalClient)
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
-        /// This frame's time for making ticks: Time.unscaledDeltaTime, or Time.deltaTime while UseScaledFrameTime is on and no client is present.
+        /// True while this frame's ticks are made from scaled frame time: UseScaledFrameTime is on and no remote client is present.
+        /// </summary>
+        private bool TicksFromScaledFrameTime() => _useScaledFrameTime && !HasRemoteClientsForFrameTime();
+
+        /// <summary>
+        /// This frame's time for making ticks: Time.unscaledDeltaTime, or Time.deltaTime while UseScaledFrameTime is on and no remote client is present.
         /// </summary>
         private double GetFrameDeltaTime()
         {
             if (!_useScaledFrameTime)
                 return Time.unscaledDeltaTime;
 
-            if (HasClientsForFrameTime())
+            if (HasRemoteClientsForFrameTime())
             {
                 if (!_scaledFrameTimeFallbackLogged)
                 {
                     _scaledFrameTimeFallbackLogged = true;
-                    NetworkManager.LogWarning($"A client is present while scaled frame time is on. Ticks are made from unscaled time while it is.");
+                    NetworkManager.LogWarning($"A remote client is present while scaled frame time is on. Ticks are made from unscaled time while it is.");
                 }
                 return Time.unscaledDeltaTime;
             }
@@ -763,8 +779,13 @@ namespace FishNet.Managing.Timing
             /* We cannot just consider time because ticks might run slower
              * from adjustments. We also cannot only consider ticks because
              * they might run faster from adjustments. Therefor require both
-             * to have pass checks. */
-            if (_pingTicks < requiredTicks || _pingStopwatch.ElapsedMilliseconds < requiredTime)
+             * to have pass checks.
+             * While ticks come from scaled frame time (a host's own client) they are the only clock,
+             * so ticks alone decide: a ping every interval of ticks, as at real time, keeps the
+             * connection's packet tick, which the server's timeout counts in ticks, as fresh as at real time. */
+            if (_pingTicks < requiredTicks)
+                return;
+            if (_pingStopwatch.ElapsedMilliseconds < requiredTime && !TicksFromScaledFrameTime())
                 return;
 
             _pingTicks = 0;

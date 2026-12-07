@@ -193,12 +193,13 @@ the version string.
   - `_useScaledFrameTime`, **not serialized**: a saved scene or prefab cannot switch it on, only code
     can. `UseScaledFrameTime` reads it.
   - `SetUseScaledFrameTime(bool)` returns whether the setting is now the value asked for. **Switching
-    it on is refused** while a local client is started or the server has any client, since a client's
-    prediction and its replicate pacing (§ 6) are measured in real time.
+    it on is refused** while a remote client is present (a client started without the server, or a server
+    client other than the host's own, § 9), since a remote client's prediction and its replicate pacing
+    (§ 6) are measured in real time.
   - `GetFrameDeltaTime()` is the one read of a frame's time for ticks, used by `IncreaseTick` and
     `UpdateNormalizedDeltaTime` (which works out a frame's ticks by the same test). **While the option
-    is on, a frame on which a local client is started or the server has a client makes its ticks from
-    unscaled time**, logged once, so a server with a client never makes its ticks from scaled time.
+    is on, a frame on which a remote client is present makes its ticks from unscaled time**, logged
+    once, so a server with a remote client never makes its ticks from scaled time.
     Only the ticks fall back: Unity's game time and physics keep whatever `Time.captureDeltaTime` the
     caller set, so a caller that sees a client undoes its capture itself.
   - Keep `Time.timeScale` at 1 while it is on: `NormalizedDeltaTime` scales by it again.
@@ -242,6 +243,42 @@ thrown while FishNet.Runtime's types are registered, so a CoreCLR player stops a
 - Widening access changes nothing for Mono or IL2CPP. Nothing in the runtime behaves differently, and the wire is
   unchanged.
 - `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+5"`, with `package.json`.
+
+### 9. Scaled frame time allows a host's own client (`4.7.4+6`)
+
+§ 7 refused scaled frame time while any client existed, a host's own client included, so a test host that
+needs its own client (to read what a client is sent) still ran at real time. A host's own client shares the
+server's `NetworkManager` and its ticks (`LocalTick` is `Tick` on a server), so it is now allowed; a remote
+client is still refused (Codari/ProjectOmega OMEGA-866). Off by default as before: nothing behaves
+differently until code switches the option on, except the version string.
+
+- `Runtime/Managing/Timing/TimeManager.cs`:
+  - `HasRemoteClientsForFrameTime()` replaces `HasClientsForFrameTime()`: true while a client is started
+    without the local server, or the server has a client whose connection is not the local one
+    (`NetworkConnection.IsLocalClient`). `SetUseScaledFrameTime` and `GetFrameDeltaTime` ask it.
+  - **The ping counts ticks alone while ticks come from scaled time** (`TicksFromScaledFrameTime`).
+    `TrySendPing` waits for both `PingInterval` of ticks and of real time on a `Stopwatch`, since adjusted
+    ticks can run fast or slow. Under scaled time ticks are the only clock, and a host's own client sends
+    nothing else: its replicates run in place, never sent. The server's client timeout
+    (`ServerManager.CheckClientTimeout`) counts **ticks** since a connection's last packet, so at one tick a
+    frame a ping each real second could let the default 60 s of ticks pass between pings at about 3,600
+    frames a second, and the server would kick its own client. Counted in ticks, the host's client pings
+    every `PingInterval` of ticks, as at real time. `RoundTripTime` was in ticks already (`ModifyPing`).
+- Checked on the host path, unchanged:
+  - **Prediction and reconcile:** a server discards state updates (`PredictionManager.ParseStateUpdate`) and
+    a host's client ignores replicates sent from the server (`NetworkBehaviour.Prediction`), so a host's
+    client neither reconciles nor replays.
+  - **Replicate pacing and the queue floor (§ 6):** `ParseTimingUpdate` returns on a server, and a host's own
+    objects are not sampled, so the host's client is never paced.
+  - **`_lastMultipleTicksTime`** is set only on a frame that makes more than one tick, which a frame captured
+    at `TickDelta` never does (§ 7's exact `TickDelta`), so `CanPingPong` keeps answering.
+  - **Real-time timers that stay real time:** the client's server timeout (`ClientManager`, real seconds,
+    which a faster clock only fills with more packets), the transport's, the scene manager's
+    "processed scenes recently" windows, the hash grid's update interval (`HashGridCondition` only) and the
+    reconcile throttle (a pure client's). Each counts real seconds against a clock that runs faster, so it
+    fires no sooner than at real time.
+- `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+6"`, with `package.json`.
+  The wire is unchanged.
 
 ## Branches
 
