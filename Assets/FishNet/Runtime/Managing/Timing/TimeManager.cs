@@ -240,9 +240,20 @@ namespace FishNet.Managing.Timing
         /// </summary>
         private bool _useScaledFrameTime;
         /// <summary>
-        /// True once the fall-back to unscaled time while a remote client is present has been logged, since scaled time was last switched on.
+        /// True once the fall-back to unscaled time while a remote client is certainly present has been logged, since scaled time was last switched on.
+        /// A fall-back for a connection that may be the host's own client authenticating is not logged, so it does not spend this.
         /// </summary>
         private bool _scaledFrameTimeFallbackLogged;
+        /// <summary>
+        /// The server's connection for this process's own client, from that client's authentication until the next one or the server's stop.
+        /// Kept here because the client forgets it (ClientManager.Connection goes back to empty) as soon as it stops,
+        /// while the server holds it until the transport reports the disconnect: without it, that connection would count as remote while it leaves.
+        /// </summary>
+        private NetworkConnection _hostsOwnConnection;
+        /// <summary>
+        /// True while this process's client is starting or started at its transport, before and after its authentication.
+        /// </summary>
+        private bool _localClientConnecting;
         /// <summary>
         /// </summary>
         private uint _localTick;
@@ -354,8 +365,15 @@ namespace FishNet.Managing.Timing
         /// With Time.captureDeltaTime set to TickDelta and the frame rate uncapped, a server runs exactly one tick a frame, as fast as its frames go: an offline simulation, not a real-time one.
         /// Only for a server with no remote client: a remote client's prediction and its replicate pacing are measured in real time.
         /// A host's own client is allowed, since it shares this manager's ticks: it neither predicts nor paces, and its ping counts ticks alone while this is on.
-        /// Switching it on is refused, and false returned, while a client is started without the server or the server has a client other than its own;
-        /// and while it is on, a frame on which either is true makes its ticks from unscaled time, logged once.
+        /// It is still sent everything over the transport, so it is one tick behind the server only when the transport delivers within a frame's pass (an in-process one);
+        /// over Tugboat each message waits real milliseconds for LiteNetLib's logic thread (UpdateTime, 15 ms), which at one tick a frame is as many ticks as there are frames in those milliseconds.
+        /// Until the host's own client is authenticated it cannot be told from a remote one: the server holds its connection from the transport's connect,
+        /// and the client learns which it is only from the server's Authenticated message. One such connection in that window counts as remote for ticks, unlogged:
+        /// it may really be remote, and the host's own client cannot ping before it is authenticated while the server's client timeout counts ticks.
+        /// Switching it on in that window is accepted, and its ticks come from scaled time from the frame the host's own client is authenticated.
+        /// Switching it on is refused, and false returned, while a remote client is certainly present: a client is started without the server, the server has
+        /// a client other than its own while its own is authenticated or none is starting, or two it cannot tell apart while its own authenticates.
+        /// While it is on, a frame on which a client counts as remote makes its ticks from unscaled time, logged once if the client is certainly remote.
         /// Keep Time.timeScale at 1 while it is on: NormalizedDeltaTime scales by it again.
         /// Off by default, and never serialized, so it is on only where code switches it on.
         /// </summary>
@@ -363,7 +381,7 @@ namespace FishNet.Managing.Timing
         /// <returns>True if the setting is now value.</returns>
         public bool SetUseScaledFrameTime(bool value)
         {
-            if (value && HasRemoteClientsForFrameTime())
+            if (value && GetRemoteClientsForFrameTime() == FrameTimeClients.Remote)
             {
                 NetworkManager.LogWarning($"Scaled frame time cannot be used while a remote client is started or connected. Ticks stay on unscaled time.");
                 return false;
@@ -375,42 +393,85 @@ namespace FishNet.Managing.Timing
         }
 
         /// <summary>
-        /// True while a client is started without the local server, or the local server has a client other than the host's own:
-        /// then ticks are made from unscaled time whatever UseScaledFrameTime says. A host's own client shares this manager's ticks, so it is not counted.
+        /// Which clients make a frame's ticks come from unscaled time.
         /// </summary>
-        private bool HasRemoteClientsForFrameTime()
+        private enum FrameTimeClients : byte
         {
-            if (NetworkManager == null)
-                return false;
-
-            if (!NetworkManager.IsServerStarted)
-                return NetworkManager.IsClientStarted;
-
-            foreach (NetworkConnection connection in NetworkManager.ServerManager.Clients.Values)
-            {
-                if (!connection.IsLocalClient)
-                    return true;
-            }
-
-            return false;
+            /// <summary>
+            /// None: no client, or only the host's own, known by its connection.
+            /// </summary>
+            None,
+            /// <summary>
+            /// One connection the server cannot tell from the host's own client, while that client is starting and not yet authenticated.
+            /// </summary>
+            MaybeHostsOwn,
+            /// <summary>
+            /// A remote client, certainly.
+            /// </summary>
+            Remote
         }
 
         /// <summary>
-        /// True while this frame's ticks are made from scaled frame time: UseScaledFrameTime is on and no remote client is present.
+        /// Which clients make this frame's ticks come from unscaled time, whatever UseScaledFrameTime says.
+        /// A client started without the local server is remote. On a server, a connection is the host's own once its client is authenticated
+        /// (ClientManager.Connection, kept in _hostsOwnConnection while it leaves); before that, while the host's own client is starting,
+        /// one other connection may be its own, since the server adds it at the transport's connect and the client is told which it is only
+        /// by the server's Authenticated message, after the version check and the authenticator. Two cannot both be its own, so one of them is remote.
         /// </summary>
-        private bool TicksFromScaledFrameTime() => _useScaledFrameTime && !HasRemoteClientsForFrameTime();
+        private FrameTimeClients GetRemoteClientsForFrameTime()
+        {
+            if (NetworkManager == null)
+                return FrameTimeClients.None;
+
+            if (!NetworkManager.IsServerStarted)
+                return NetworkManager.IsClientStarted ? FrameTimeClients.Remote : FrameTimeClients.None;
+
+            int unknown = 0;
+            foreach (NetworkConnection connection in NetworkManager.ServerManager.Clients.Values)
+            {
+                if (!connection.IsLocalClient && !ReferenceEquals(connection, _hostsOwnConnection))
+                    unknown++;
+            }
+
+            if (unknown == 0)
+                return FrameTimeClients.None;
+            if (unknown == 1 && HostsOwnClientIsAuthenticating())
+                return FrameTimeClients.MaybeHostsOwn;
+
+            return FrameTimeClients.Remote;
+        }
 
         /// <summary>
-        /// This frame's time for making ticks: Time.unscaledDeltaTime, or Time.deltaTime while UseScaledFrameTime is on and no remote client is present.
+        /// True while this process's client is starting or started at its transport but has not been told its connection by the server.
+        /// </summary>
+        private bool HostsOwnClientIsAuthenticating()
+        {
+            if (!_localClientConnecting)
+                return false;
+
+            NetworkConnection connection = NetworkManager.ClientManager.Connection;
+            return connection is null || !connection.IsAuthenticated;
+        }
+
+        /// <summary>
+        /// True while this frame's ticks are made from scaled frame time: UseScaledFrameTime is on and no client counts as remote.
+        /// </summary>
+        private bool TicksFromScaledFrameTime() => _useScaledFrameTime && GetRemoteClientsForFrameTime() == FrameTimeClients.None;
+
+        /// <summary>
+        /// This frame's time for making ticks: Time.unscaledDeltaTime, or Time.deltaTime while UseScaledFrameTime is on and no client counts as remote.
         /// </summary>
         private double GetFrameDeltaTime()
         {
             if (!_useScaledFrameTime)
                 return Time.unscaledDeltaTime;
 
-            if (HasRemoteClientsForFrameTime())
+            FrameTimeClients clients = GetRemoteClientsForFrameTime();
+            if (clients != FrameTimeClients.None)
             {
-                if (!_scaledFrameTimeFallbackLogged)
+                /* Only a client that is certainly remote is logged: the host's own client authenticating is expected, and logging it would spend
+                 * the one warning a remote client arriving later needs. */
+                if (clients == FrameTimeClients.Remote && !_scaledFrameTimeFallbackLogged)
                 {
                     _scaledFrameTimeFallbackLogged = true;
                     NetworkManager.LogWarning($"A remote client is present while scaled frame time is on. Ticks are made from unscaled time while it is.");
@@ -565,6 +626,7 @@ namespace FishNet.Managing.Timing
             networkManager.StatisticsManager.TryGetNetworkTrafficStatistics(out _networkTrafficStatistics);
             networkManager.ServerManager.OnServerConnectionState += ServerManager_OnServerConnectionState;
             networkManager.ClientManager.OnClientConnectionState += ClientManager_OnClientConnectionState;
+            networkManager.ClientManager.OnAuthenticated += ClientManager_OnAuthenticated;
 
             AddNetworkLoops();
         }
@@ -587,6 +649,8 @@ namespace FishNet.Managing.Timing
         /// </summary>
         private void ClientManager_OnClientConnectionState(ClientConnectionStateArgs obj)
         {
+            _localClientConnecting = obj.ConnectionState == LocalConnectionState.Starting || obj.ConnectionState == LocalConnectionState.Started;
+
             if (obj.ConnectionState != LocalConnectionState.Started)
             {
                 if (!NetworkManager.IsServerStarted)
@@ -621,7 +685,17 @@ namespace FishNet.Managing.Timing
                 LastPacketTick.ResetTicks();
                 ServerUptime = 0f;
                 Tick = 0;
+                _hostsOwnConnection = null;
             }
+        }
+
+        /// <summary>
+        /// Remembers a host's own connection once its client is told which it is, so scaled frame time still knows it while it leaves.
+        /// </summary>
+        private void ClientManager_OnAuthenticated()
+        {
+            if (NetworkManager.IsServerStarted)
+                _hostsOwnConnection = NetworkManager.ClientManager.Connection;
         }
 
         /// <summary>
