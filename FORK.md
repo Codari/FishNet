@@ -193,13 +193,14 @@ the version string.
   - `_useScaledFrameTime`, **not serialized**: a saved scene or prefab cannot switch it on, only code
     can. `UseScaledFrameTime` reads it.
   - `SetUseScaledFrameTime(bool)` returns whether the setting is now the value asked for. **Switching
-    it on is refused** while a remote client is present (a client started without the server, or a server
-    client other than the host's own, § 9), since a remote client's prediction and its replicate pacing
-    (§ 6) are measured in real time.
+    it on is refused** while a remote client is certainly present (a client started without the server, or a
+    server client other than the host's own, § 9 and § 10), since a remote client's prediction and its
+    replicate pacing (§ 6) are measured in real time.
   - `GetFrameDeltaTime()` is the one read of a frame's time for ticks, used by `IncreaseTick` and
     `UpdateNormalizedDeltaTime` (which works out a frame's ticks by the same test). **While the option
-    is on, a frame on which a remote client is present makes its ticks from unscaled time**, logged
-    once, so a server with a remote client never makes its ticks from scaled time.
+    is on, a frame on which a client counts as remote makes its ticks from unscaled time**, logged
+    once for a client that is certainly remote (§ 10), so a server with a remote client never makes its
+    ticks from scaled time.
     Only the ticks fall back: Unity's game time and physics keep whatever `Time.captureDeltaTime` the
     caller set, so a caller that sees a client undoes its capture itself.
   - Keep `Time.timeScale` at 1 while it is on: `NormalizedDeltaTime` scales by it again.
@@ -249,13 +250,14 @@ thrown while FishNet.Runtime's types are registered, so a CoreCLR player stops a
 § 7 refused scaled frame time while any client existed, a host's own client included, so a test host that
 needs its own client (to read what a client is sent) still ran at real time. A host's own client shares the
 server's `NetworkManager` and its ticks (`LocalTick` is `Tick` on a server), so it is now allowed; a remote
-client is still refused (Codari/ProjectOmega OMEGA-866). Off by default as before: nothing behaves
-differently until code switches the option on, except the version string.
+client is still refused (Codari/ProjectOmega OMEGA-866; Ryan's go for this change, 2026-12-07). Off by
+default as before: nothing behaves differently until code switches the option on, except the version string.
 
 - `Runtime/Managing/Timing/TimeManager.cs`:
-  - `HasRemoteClientsForFrameTime()` replaces `HasClientsForFrameTime()`: true while a client is started
-    without the local server, or the server has a client whose connection is not the local one
-    (`NetworkConnection.IsLocalClient`). `SetUseScaledFrameTime` and `GetFrameDeltaTime` ask it.
+  - `HasClientsForFrameTime()` became the test of a remote client: a client started without the local
+    server, or a server client whose connection is not the host's own (`NetworkConnection.IsLocalClient`).
+    `SetUseScaledFrameTime` and `GetFrameDeltaTime` ask it. It is `GetRemoteClientsForFrameTime()` since
+    § 10, which also covers the host's own client before it is authenticated.
   - **The ping counts ticks alone while ticks come from scaled time** (`TicksFromScaledFrameTime`).
     `TrySendPing` waits for both `PingInterval` of ticks and of real time on a `Stopwatch`, since adjusted
     ticks can run fast or slow. Under scaled time ticks are the only clock, and a host's own client sends
@@ -277,7 +279,57 @@ differently until code switches the option on, except the version string.
     "processed scenes recently" windows, the hash grid's update interval (`HashGridCondition` only) and the
     reconcile throttle (a pure client's). Each counts real seconds against a clock that runs faster, so it
     fires no sooner than at real time.
+- **Shared ticks, not shared delivery.** A host's own client shares the server's ticks, but it is still sent
+  everything over the transport, and what it sends (RPCs, broadcasts, pings) goes over the transport too; only
+  its replicates run in place. With an in-process transport that hands a packet over within the frame's
+  passes, the host's client is one tick behind the server, as at 60 Hz. **With Tugboat it is behind by real
+  time:** its loopback is a LiteNetLib peer like any other, and LiteNetLib's logic thread sends every
+  `UpdateTime` (15 ms) of real time. At 60 Hz that is inside a tick; at one tick a frame it is as many ticks as
+  frames in those milliseconds, dozens at a fast frame rate. So under scaled time, a caller that waits a number
+  of ticks for its own client to be sent something, or for the server to receive what that client sent, can
+  read before it arrived, and a check that something was refused can pass because the request never got there.
+  Such a caller waits for the message itself, or uses an in-process transport (Codari/ProjectOmega did, for
+  its fast-clock host fixtures, after one passed vacuously over Tugboat).
 - `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+6"`, with `package.json`.
+  The wire is unchanged.
+
+### 10. A host's own client before it is authenticated (`4.7.4+7`)
+
+§ 9 knew a host's own client by `NetworkConnection.IsLocalClient`, which is true only from the client's
+authentication. `ServerManager` adds the connection to `Clients` at the transport's connect
+(`Transport_OnRemoteConnectionState`), but the client is told which connection it is only by the server's
+`Authenticated` message (`ClientManager.ParseAuthenticated` sets `ClientManager.Connection`), after the version
+check and the authenticator, which can take any number of frames. In that window the host's connection counted
+as remote: `SetUseScaledFrameTime(true)` was refused with a warning about a remote client that did not exist,
+and with the option already on the fall-back to unscaled time was logged, which spent the one warning a real
+remote client arriving later would get. The same happened as the host's client left: `ClientManager.Connection`
+goes back to the empty connection at the client's stop, while the server holds the connection until the
+transport reports the disconnect. Soren's review of Codari/FishNet#4; Ryan's go for this change, 2026-12-07.
+
+Nothing in FishNet tells the host's connection from a remote one before authentication. A transport knows
+only connection ids; Tugboat's loopback is a UDP peer from 127.0.0.1 like a client in another process on the
+same machine; `Transport.IsLocalTransport` is true only for an offline transport (Yak, a stub here), and
+nothing in the runtime reads it. Telling them apart would need a new handshake message, a wire change for a
+debugging aid. So the window stays, and is made harmless:
+
+- `Runtime/Managing/Timing/TimeManager.cs`:
+  - `GetRemoteClientsForFrameTime()` replaces `HasRemoteClientsForFrameTime()` and answers `FrameTimeClients`:
+    `None`, `MaybeHostsOwn` or `Remote`. A server connection is the host's own if it `IsLocalClient` or is the one
+    the host's client was last told (`_hostsOwnConnection`, set on `ClientManager.OnAuthenticated` while the
+    server is started, cleared when the server stops), so it is still known while it leaves. While this
+    process's client is starting or started at its transport (`_localClientConnecting`, from
+    `ClientManager.OnClientConnectionState`) and not yet authenticated, **one** connection not known to be its
+    own is `MaybeHostsOwn`; two or more are `Remote`, since only one can be its own; any while the host's
+    client is authenticated, or none is starting, are `Remote`.
+  - **Ticks still fall back for `MaybeHostsOwn`**, unlogged. It may really be remote, and the host's own
+    client cannot ping before it is authenticated (`IncreaseTick` pings only while `IsClientStarted`, which
+    needs authentication, and a ping from an unauthenticated connection is kicked as an exploit), while the
+    server's client timeout counts ticks: at one tick a frame a slow authenticator could see the server time
+    out its own client. Ticks come from scaled time from the frame the host's client is authenticated.
+  - `SetUseScaledFrameTime(true)` is refused, and the fall-back logged, only for `Remote`. Switched on during
+    the window, it is accepted.
+  - `TicksFromScaledFrameTime()` (the ping, § 9) is true only for `None`.
+- `Runtime/Managing/NetworkManager.cs`: `FISHNET_VERSION` is `"4.7.4+7"`, with `package.json`.
   The wire is unchanged.
 
 ## Branches
