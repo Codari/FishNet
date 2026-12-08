@@ -366,7 +366,7 @@ namespace FishNet.Managing.Timing
         /// Only for a server with no remote client: a remote client's prediction and its replicate pacing are measured in real time.
         /// A host's own client is allowed, since it shares this manager's ticks: it neither predicts nor paces, and its ping counts ticks alone while this is on.
         /// It is still sent everything over the transport, so it is one tick behind the server only when the transport delivers within a frame's pass (an in-process one);
-        /// over Tugboat each message waits real milliseconds for LiteNetLib's logic thread (UpdateTime, 15 ms), which at one tick a frame are as many ticks as frames.
+        /// over Tugboat each message waits real milliseconds for LiteNetLib's logic thread (UpdateTime, 15 ms), which at one tick a frame is as many ticks as there are frames in those milliseconds.
         /// Until the host's own client is authenticated it cannot be told from a remote one: the server holds its connection from the transport's connect,
         /// and the client learns which it is only from the server's Authenticated message. One such connection in that window counts as remote for ticks, unlogged:
         /// it may really be remote, and the host's own client cannot ping before it is authenticated while the server's client timeout counts ticks.

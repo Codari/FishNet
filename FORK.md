@@ -254,10 +254,11 @@ client is still refused (Codari/ProjectOmega OMEGA-866; Ryan's go for this chang
 default as before: nothing behaves differently until code switches the option on, except the version string.
 
 - `Runtime/Managing/Timing/TimeManager.cs`:
-  - `HasClientsForFrameTime()` became the test of a remote client: a client started without the local
-    server, or a server client whose connection is not the host's own (`NetworkConnection.IsLocalClient`).
-    `SetUseScaledFrameTime` and `GetFrameDeltaTime` ask it. It is `GetRemoteClientsForFrameTime()` since
-    § 10, which also covers the host's own client before it is authenticated.
+  - `HasRemoteClientsForFrameTime()` replaces `HasClientsForFrameTime()`: true while a client is started
+    without the local server, or the server has a client whose connection is not the local one
+    (`NetworkConnection.IsLocalClient`). `SetUseScaledFrameTime` and `GetFrameDeltaTime` ask it. § 10
+    replaces it with `GetRemoteClientsForFrameTime()`, which also covers the host's own client before it is
+    authenticated.
   - **The ping counts ticks alone while ticks come from scaled time** (`TicksFromScaledFrameTime`).
     `TrySendPing` waits for both `PingInterval` of ticks and of real time on a `Stopwatch`, since adjusted
     ticks can run fast or slow. Under scaled time ticks are the only clock, and a host's own client sends
